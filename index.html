@@ -351,9 +351,58 @@
         .hidden {
             display: none !important;
         }
+
+        /* Portrait Orientation Blocker Overlay */
+        .portrait-lock-overlay {
+            position: fixed;
+            inset: 0;
+            z-index: 9999;
+            background: var(--bg-main);
+            color: var(--text-primary);
+            display: none;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 28px;
+            text-align: center;
+        }
+
+        @media screen and (orientation: portrait) {
+            .portrait-lock-overlay {
+                display: flex;
+            }
+        }
+
+        @keyframes phoneTilt {
+            0%, 20% { transform: rotate(0deg); }
+            55%, 80% { transform: rotate(-90deg); }
+            100% { transform: rotate(0deg); }
+        }
+
+        .phone-rotate-icon {
+            animation: phoneTilt 2.4s ease-in-out infinite;
+            color: #ea4335;
+        }
     </style>
 </head>
 <body>
+
+<!-- Mandatory Landscape Orientation Overlay -->
+<div class="portrait-lock-overlay" id="portrait-lock-overlay">
+    <div class="phone-rotate-icon mb-5">
+        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2" width="12" height="20" rx="2.5" ry="2.5"></rect>
+            <line x1="12" y1="18" x2="12.01" y2="18"></line>
+        </svg>
+    </div>
+    <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-red-500/10 text-red-500 text-xs font-bold mb-3 border border-red-500/25">
+        LANDSCAPE MODE ONLY
+    </div>
+    <h2 class="text-2xl font-extrabold mb-2">Putar Perangkat ke Mode Landscape</h2>
+    <p class="text-sm theme-text-secondary max-w-xs leading-relaxed">
+        Game <strong>Save Rupiah</strong> hanya dapat dimainkan dalam posisi horizontal (<em>Landscape</em>) agar jarak grafik dan rintangan candlestick sama persis seperti di PC.
+    </p>
+</div>
 
 <div id="game-container">
     <!-- Google Finance Live Currency Header -->
@@ -710,10 +759,16 @@
     const START_MONTH_INDEX = 8; // Sep
     const START_DAY = 9;         // Sep 9
 
+    // Unified Virtual PC Reference Resolution (ensures identical obstacle spacing & sightline on phones & PC)
+    const VIRTUAL_MIN_WIDTH = 1280;
+    const VIRTUAL_MIN_HEIGHT = 720;
+
     // --- Game State ---
-    let width = window.innerWidth || 1024;
-    let height = window.innerHeight || 768;
+    let width = VIRTUAL_MIN_WIDTH;
+    let height = VIRTUAL_MIN_HEIGHT;
+    let viewScale = 1;
     let dpr = window.devicePixelRatio || 1;
+    let isPortraitBlocked = false;
 
     let rightAxisWidth = 82;
     let bottomAxisHeight = 48;
@@ -725,81 +780,102 @@
     let bestScore = parseInt(getSavedItem('save_rupiah_best', '0'), 10) || 0;
     startBestScoreEl.textContent = bestScore;
 
-    // Input state
-    let isHolding = false;
-
-    // Secret Cheat States (Activated strictly via keyboard 'C' and 'V')
+    // Secret Cheat States (Keyboard only: C = Auto-Pilot, V = Speed Cycle 1x -> 10x -> 100x -> 1000x -> 10000x -> 1x)
+    const SPEED_LEVELS = [1, 10, 100, 1000, 10000];
     let cheatAutoPilot = false;
-    const SPEED_STAGES = [1, 10, 100];
-    let speedStageIndex = 0; // 0 -> 1x (default), 1 -> 10x, 2 -> 100x
+    let speedStage = 0;
+    let speedMultiplier = SPEED_LEVELS[speedStage];
 
-    function getSpeedMultiplier() {
-        return SPEED_STAGES[speedStageIndex];
-    }
-
-    function toggleAutoPilot() {
-        initAudio();
-        cheatAutoPilot = !cheatAutoPilot;
-        if (!cheatAutoPilot) {
-            isHolding = false;
-        }
-        playCheatToggleSound(cheatAutoPilot, false);
-    }
-
-    function cycleTurboSpeed() {
-        initAudio();
-        speedStageIndex = (speedStageIndex + 1) % SPEED_STAGES.length;
-        const mult = getSpeedMultiplier();
-        playCheatToggleSound(mult > 1, true);
-    }
-
-    // Player (The Red Dot on the Chart)
+    // Physics & Movement
+    let isHolding = false;
     const player = {
-        x: 220,
+        x: 260,
         y: 300,
         vy: 0,
-        radius: 9,
-        haloRadius: 21,
-        trail: []
+        radius: 11,
+        gravity: 1380,
+        liftAccel: -2750,
+        maxFallSpeed: 540,
+        maxRiseSpeed: -520
     };
 
-    // Scrolling & Obstacles
-    const FIXED_DT = 1 / 120;
-    const CLIMB_ACCEL = -1480;
-    const GRAVITY_ACCEL = 1420;
-    const MAX_VEL = 460;
+    let baseScrollSpeed = 235;
+    let currentScrollSpeed = 235;
+    let worldDistance = 0;
+    const daySpacing = 225;
 
-    let scrollSpeed = 270;
-    let distanceTraveled = 0;
-    const daySpacing = 175;
-    let candles = [];
+    // Trail History (Graph Line)
+    let trail = [];
+    const trailSampleStep = 4;
+    let trailDistAccumulator = 0;
+
+    // Obstacles (Red Candlesticks)
+    let obstacles = [];
+    const obstacleSpacing = 335;
+    let volatileAnnounced = false;
+    let volatileAlertTimer = 0;
+
+    // Crash Particles
     let particles = [];
-    let spawnTimer = 0;
-    let volatileActive = false;
-    let volatileBannerTimeout = null;
     let lastTimestamp = 0;
     let animTime = 0;
     let physicsAccumulator = 0;
 
-    // --- Resize Handling ---
+    // --- Orientation & Unified PC Virtual Scale Handling ---
+    function checkOrientationLock() {
+        const winW = window.innerWidth || 1024;
+        const winH = window.innerHeight || 768;
+        const portrait = winH > winW;
+
+        if (portrait && !isPortraitBlocked) {
+            isPortraitBlocked = true;
+            isHolding = false;
+            if (gameState === 'PLAYING') {
+                togglePause();
+            }
+        } else if (!portrait && isPortraitBlocked) {
+            isPortraitBlocked = false;
+        }
+    }
+
     function resizeCanvas() {
-        width = window.innerWidth || 1024;
-        height = window.innerHeight || 768;
+        const winW = window.innerWidth || 1280;
+        const winH = window.innerHeight || 720;
+        checkOrientationLock();
+
+        const aspect = winW / Math.max(1, winH);
+        if (winW < VIRTUAL_MIN_WIDTH || winH < VIRTUAL_MIN_HEIGHT) {
+            if (aspect >= VIRTUAL_MIN_WIDTH / VIRTUAL_MIN_HEIGHT) {
+                height = VIRTUAL_MIN_HEIGHT;
+                width = Math.round(height * aspect);
+            } else {
+                width = VIRTUAL_MIN_WIDTH;
+                height = Math.round(width / Math.max(0.5, aspect));
+            }
+        } else {
+            width = winW;
+            height = winH;
+        }
+
+        viewScale = winW / width;
         dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-        canvas.width = Math.floor(width * dpr);
-        canvas.height = Math.floor(height * dpr);
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        canvas.width = Math.floor(winW * dpr);
+        canvas.height = Math.floor(winH * dpr);
+        ctx.setTransform(dpr * viewScale, 0, 0, dpr * viewScale, 0, 0);
 
-        rightAxisWidth = width < 640 ? 64 : 82;
-        bottomAxisHeight = width < 640 ? 40 : 48;
-        chartWidth = Math.max(180, width - rightAxisWidth);
-        chartBottomY = Math.max(180, height - bottomAxisHeight);
+        rightAxisWidth = 82;
+        bottomAxisHeight = 48;
+        chartWidth = Math.max(200, width - rightAxisWidth);
+        chartBottomY = Math.max(200, height - bottomAxisHeight);
 
-        player.x = Math.min(260, Math.max(96, chartWidth * 0.25));
+        player.x = Math.min(260, Math.max(200, chartWidth * 0.22));
     }
 
     window.addEventListener('resize', resizeCanvas);
+    window.addEventListener('orientationchange', () => {
+        setTimeout(resizeCanvas, 80);
+    });
     resizeCanvas();
 
     // --- Coordinate <-> Currency Rate Helpers ---
@@ -809,143 +885,261 @@
     }
 
     function yToRate(y) {
-        const ratio = Math.max(0, Math.min(1, y / chartBottomY));
+        const clampedY = Math.max(0, Math.min(chartBottomY, y));
+        const ratio = clampedY / Math.max(1, chartBottomY);
         return Y_MAX_RATE - ratio * (Y_MAX_RATE - Y_MIN_RATE);
     }
 
-    function formatDateLabel(dayOffset) {
-        const totalDays = START_DAY + dayOffset;
-        const monthShift = Math.floor((totalDays - 1) / 30);
-        const dayOfMonth = ((totalDays - 1) % 30) + 1;
-        const monthName = MONTHS[(START_MONTH_INDEX + monthShift) % 12];
-        return `${monthName} ${dayOfMonth}`;
+    function formatNumberWithCommas(num) {
+        return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     }
 
-    function formatIDR(num) {
-        return num.toLocaleString('en-US', {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2
-        });
+    function getDateLabelForDayOffset(dayOffset) {
+        const daysInMonths = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        let m = START_MONTH_INDEX;
+        let d = START_DAY + dayOffset;
+
+        while (d > daysInMonths[m]) {
+            d -= daysInMonths[m];
+            m = (m + 1) % 12;
+        }
+        return `${MONTHS[m]} ${d}`;
     }
 
-    // --- Update Google Finance Top-Left Header ---
-    function updateFinanceUI() {
+    function updateFinanceHeader() {
         const currentRate = yToRate(player.y);
         const diff = currentRate - BASELINE_RATE;
         const pct = (diff / BASELINE_RATE) * 100;
 
-        liveRateEl.textContent = `${formatIDR(currentRate)} Indonesian Rupiah`;
+        liveRateEl.textContent = `${formatNumberWithCommas(currentRate)} Indonesian Rupiah`;
+
+        const sign = diff >= 0 ? '+' : '';
+        const arrow = diff >= 0 ? '↑' : '↓';
+        liveChangeEl.textContent = `${sign}${diff.toFixed(2)} (${sign}${pct.toFixed(2)}%) ${arrow} today`;
 
         if (diff >= 0) {
             liveChangeEl.className = 'rate-change rate-up-bad';
-            liveChangeEl.textContent = `+${formatIDR(diff)} (${pct.toFixed(2)}%) ↑ today`;
         } else {
             liveChangeEl.className = 'rate-change rate-down-good';
-            liveChangeEl.textContent = `${formatIDR(diff)} (${Math.abs(pct).toFixed(2)}%) ↓ today`;
         }
 
-        const currentDayIndex = Math.max(0, Math.floor((distanceTraveled + player.x) / daySpacing));
-        const dateStr = formatDateLabel(currentDayIndex);
+        const currentDayIndex = Math.max(0, Math.floor((worldDistance + player.x) / daySpacing));
+        const dateStr = getDateLabelForDayOffset(currentDayIndex);
         liveDateEl.textContent = `${dateStr} · Rupiah tracker`;
     }
 
-    // --- Setup Initial Demo Scene ---
+    // --- Initialize / Reset Game Scene ---
     function setupInitialScene() {
         score = 0;
         scoreDisplayEl.textContent = '0';
-        volatileActive = false;
+        worldDistance = 0;
+        currentScrollSpeed = baseScrollSpeed;
+        volatileAnnounced = false;
+        volatileAlertTimer = 0;
         marketAlertEl.classList.remove('visible');
-        clearTimeout(volatileBannerTimeout);
+        particles = [];
+        obstacles = [];
+        trail = [];
+        trailDistAccumulator = 0;
+        physicsAccumulator = 0;
 
-        distanceTraveled = 0;
+        player.x = Math.min(260, Math.max(200, chartWidth * 0.22));
         player.y = rateToY(18258.67);
         player.vy = 0;
-        player.trail = [];
+        isHolding = false;
 
-        const startX = -10;
-        const step = 6;
-        for (let x = startX; x <= player.x; x += step) {
-            const t = (x - startX) / Math.max(1, player.x - startX);
-            const wave = Math.sin(t * Math.PI * 3.1) * 34 + Math.cos(t * Math.PI * 1.4) * 16 - (1 - t) * 45;
-            player.trail.push({
+        // Pre-populate wavy historical line from x = 0 to player.x
+        const step = 4;
+        for (let sx = 0; sx <= player.x; sx += step) {
+            const progress = sx / Math.max(1, player.x);
+            const wave = Math.sin(progress * Math.PI * 2.6) * 28 + Math.cos(progress * Math.PI * 4.2) * 12;
+            const sy = player.y + (1 - progress) * 55 - wave * Math.sin(progress * Math.PI * 0.85);
+            trail.push({ x: sx, y: Math.max(40, Math.min(chartBottomY - 30, sy)) });
+        }
+        trail.push({ x: player.x, y: player.y });
+
+        // Spawn initial candlesticks across the screen
+        const firstCandleX = player.x + 250;
+        for (let i = 0; i < 5; i++) {
+            spawnCandlestick(firstCandleX + i * obstacleSpacing, i);
+        }
+
+        updateFinanceHeader();
+    }
+
+    // --- Spawn Candlestick Obstacles ---
+    function spawnCandlestick(spawnX, indexHint) {
+        const candleWidth = 56;
+        const minGap = 168;
+        const maxGap = 215;
+        const difficultyShrink = Math.min(24, score * 1.1);
+        const gapHeight = Math.max(146, (minGap + Math.random() * (maxGap - minGap)) - difficultyShrink);
+
+        const marginTop = 64;
+        const marginBottom = 64;
+        const minGapCenter = marginTop + gapHeight / 2;
+        const maxGapCenter = chartBottomY - marginBottom - gapHeight / 2;
+
+        let gapCenterY = minGapCenter + Math.random() * Math.max(20, maxGapCenter - minGapCenter);
+
+        if (obstacles.length > 0) {
+            const prev = obstacles[obstacles.length - 1];
+            const maxVerticalShift = 185;
+            gapCenterY = Math.max(
+                minGapCenter,
+                Math.min(maxGapCenter, prev.baseGapCenterY + (Math.random() * 2 - 1) * maxVerticalShift)
+            );
+        }
+
+        const effectiveIndex = typeof indexHint === 'number' ? indexHint : (score + obstacles.length);
+        const canMove = effectiveIndex >= 3;
+        const isMoving = canMove && (Math.random() < 0.62);
+
+        const moveAmp = isMoving ? (38 + Math.random() * 44) : 0;
+        const moveFreq = isMoving ? (1.55 + Math.random() * 1.15) : 0;
+        const movePhase = Math.random() * Math.PI * 2;
+
+        obstacles.push({
+            x: spawnX,
+            width: candleWidth,
+            baseGapCenterY: gapCenterY,
+            gapCenterY: gapCenterY,
+            gapHeight: gapHeight,
+            isMoving: isMoving,
+            moveAmp: moveAmp,
+            moveFreq: moveFreq,
+            movePhase: movePhase,
+            passed: false,
+            wickLength: 16
+        });
+    }
+
+    // --- Deterministic Kinematics Auto-Pilot AI (Zero-Crash Long-Run Controller) ---
+    function computeAutoPilotHold() {
+        const safeTop = 44;
+        const safeBottom = chartBottomY - 44;
+
+        // Find upcoming candlestick whose right edge hasn't cleared the player yet
+        let targetObs = null;
+        for (let i = 0; i < obstacles.length; i++) {
+            const obs = obstacles[i];
+            if (obs.x + obs.width + 10 >= player.x - player.radius) {
+                targetObs = obs;
+                break;
+            }
+        }
+
+        let desiredY = chartBottomY * 0.48;
+        let desiredVy = 0;
+
+        if (targetObs) {
+            const speed = Math.max(1, currentScrollSpeed);
+            // Predict time window while player passes through the candlestick width
+            const distToFront = Math.max(0, (targetObs.x - player.radius - 14) - player.x);
+            const distToBack = Math.max(0, (targetObs.x + targetObs.width + player.radius + 14) - player.x);
+            const tEnter = distToFront / speed;
+            const tExit = distToBack / speed;
+            const tMid = (tEnter + tExit) * 0.5;
+
+            if (targetObs.isMoving) {
+                const futurePhaseMid = targetObs.movePhase + targetObs.moveFreq * tMid;
+                const futurePhaseEnter = targetObs.movePhase + targetObs.moveFreq * tEnter;
+                const futurePhaseExit = targetObs.movePhase + targetObs.moveFreq * tExit;
+
+                const minCenter = targetObs.gapHeight / 2 + 38;
+                const maxCenter = chartBottomY - targetObs.gapHeight / 2 - 38;
+
+                const centerMid = Math.max(minCenter, Math.min(maxCenter,
+                    targetObs.baseGapCenterY + Math.sin(futurePhaseMid) * targetObs.moveAmp));
+                const centerEnter = Math.max(minCenter, Math.min(maxCenter,
+                    targetObs.baseGapCenterY + Math.sin(futurePhaseEnter) * targetObs.moveAmp));
+                const centerExit = Math.max(minCenter, Math.min(maxCenter,
+                    targetObs.baseGapCenterY + Math.sin(futurePhaseExit) * targetObs.moveAmp));
+
+                // Aim at the intersection sweet-spot of entry and exit gap openings
+                const safeTopBound = Math.max(centerEnter, centerExit) - targetObs.gapHeight * 0.36;
+                const safeBotBound = Math.min(centerEnter, centerExit) + targetObs.gapHeight * 0.36;
+                desiredY = (safeTopBound <= safeBotBound)
+                    ? (safeTopBound + safeBotBound) * 0.5
+                    : centerMid;
+
+                // Match vertical velocity of the moving gap when close
+                if (tEnter < 0.45) {
+                    desiredVy = Math.cos(futurePhaseMid) * targetObs.moveAmp * targetObs.moveFreq * 0.65;
+                }
+            } else {
+                desiredY = targetObs.gapCenterY;
+            }
+        }
+
+        desiredY = Math.max(safeTop, Math.min(safeBottom, desiredY));
+
+        // Exact stopping distance kinematics: d_stop = v^2 / (2 * a)
+        // Net upward acceleration when holding: a_up = -(gravity + liftAccel) > 0
+        // Net downward acceleration when released: a_down = gravity > 0
+        const upBrakeAccel = Math.max(100, -(player.gravity + player.liftAccel));
+        const downBrakeAccel = Math.max(100, player.gravity);
+
+        let predictedStopY = player.y;
+        if (player.vy < 0) {
+            // Moving upward: where will we stop if we release right now?
+            predictedStopY = player.y - (player.vy * player.vy) / (2 * downBrakeAccel);
+        } else if (player.vy > 0) {
+            // Moving downward: where will we stop if we hold right now?
+            predictedStopY = player.y + (player.vy * player.vy) / (2 * upBrakeAccel);
+        }
+
+        // Emergency ceiling/floor guard
+        if (predictedStopY <= safeTop + 6) return false;
+        if (predictedStopY >= safeBottom - 6) return true;
+
+        // Track desired trajectory smoothly without overshoot
+        const targetAheadY = desiredY + desiredVy * 0.12;
+        return predictedStopY > targetAheadY;
+    }
+
+    // --- Collision Detection ---
+    function checkCircleRectCollision(cx, cy, cr, rx, ry, rw, rh) {
+        const closestX = Math.max(rx, Math.min(cx, rx + rw));
+        const closestY = Math.max(ry, Math.min(cy, ry + rh));
+        const dx = cx - closestX;
+        const dy = cy - closestY;
+        return (dx * dx + dy * dy) < (cr * cr);
+    }
+
+    function createCrashParticles(x, y) {
+        const theme = isDarkMode ? THEMES.dark : THEMES.light;
+        for (let i = 0; i < 26; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const speed = 70 + Math.random() * 240;
+            particles.push({
                 x: x,
-                y: Math.max(50, Math.min(chartBottomY - 40, player.y + wave))
+                y: y,
+                vx: Math.cos(angle) * speed,
+                vy: Math.sin(angle) * speed - 60,
+                size: 3 + Math.random() * 5,
+                alpha: 1,
+                color: i % 3 === 0 ? (isDarkMode ? '#e8eaed' : '#202124') : theme.particleFill
             });
-        }
-        player.trail.push({ x: player.x, y: player.y });
-
-        candles = [];
-        particles = [];
-        spawnTimer = 0.55;
-        physicsAccumulator = 0;
-        updateFinanceUI();
-    }
-
-    function startGame() {
-        initAudio();
-        setupInitialScene();
-        gameState = 'PLAYING';
-        startOverlay.classList.add('hidden');
-        pauseOverlay.classList.add('hidden');
-        gameoverOverlay.classList.add('hidden');
-        updatePauseButtonIcon();
-    }
-
-    function togglePause() {
-        if (gameState === 'PLAYING') {
-            gameState = 'PAUSED';
-            isHolding = false;
-            pauseOverlay.classList.remove('hidden');
-            updatePauseButtonIcon();
-        } else if (gameState === 'PAUSED') {
-            gameState = 'PLAYING';
-            lastTimestamp = performance.now();
-            pauseOverlay.classList.add('hidden');
-            updatePauseButtonIcon();
-        }
-    }
-
-    function updatePauseButtonIcon() {
-        if (gameState === 'PAUSED') {
-            iconPause.classList.add('hidden');
-            iconPlay.classList.remove('hidden');
-        } else {
-            iconPause.classList.remove('hidden');
-            iconPlay.classList.add('hidden');
         }
     }
 
     function triggerGameOver(reasonText) {
-        if (gameState === 'GAMEOVER') return;
         gameState = 'GAMEOVER';
         isHolding = false;
         playCrashSound();
-
-        for (let i = 0; i < 24; i++) {
-            const angle = (Math.PI * 2 * i) / 24 + Math.random() * 0.2;
-            const speed = 90 + Math.random() * 240;
-            particles.push({
-                x: player.x,
-                y: player.y,
-                vx: Math.cos(angle) * speed,
-                vy: Math.sin(angle) * speed,
-                radius: 3 + Math.random() * 4.5,
-                life: 1.0
-            });
-        }
+        createCrashParticles(player.x, player.y);
 
         if (score > bestScore) {
             bestScore = score;
             setSavedItem('save_rupiah_best', String(bestScore));
         }
 
-        const currentRate = yToRate(player.y);
+        startBestScoreEl.textContent = bestScore;
         finalScoreEl.textContent = score;
         finalBestEl.textContent = bestScore;
-        finalRateEl.textContent = `${formatIDR(currentRate)} IDR`;
-        if (gameoverReasonEl && reasonText) {
-            gameoverReasonEl.textContent = reasonText;
-        }
+        finalRateEl.textContent = `${formatNumberWithCommas(yToRate(player.y))} IDR`;
+        gameoverReasonEl.textContent = reasonText;
 
         setTimeout(() => {
             if (gameState === 'GAMEOVER') {
@@ -954,555 +1148,411 @@
         }, 420);
     }
 
-    // --- Spawn Candlestick Obstacles ---
-    function spawnCandlestick() {
-        const candleWidth = width < 640 ? 44 : 56;
-        const minGap = width < 640 ? 156 : 168;
-        const maxGap = width < 640 ? 196 : 215;
-        const difficultyShrink = Math.min(24, score * 1.1);
-        const gapHeight = Math.max(146, (minGap + Math.random() * (maxGap - minGap)) - difficultyShrink);
+    // --- Single Fixed-Timestep Physics Step (120Hz internal resolution) ---
+    function stepSimulation(stepDt) {
+        animTime += stepDt;
 
-        const marginTop = 64;
-        const marginBottom = 64;
-        const minCenter = marginTop + gapHeight / 2;
-        const maxCenter = chartBottomY - marginBottom - gapHeight / 2;
-        const gapCenterY = minCenter + Math.random() * Math.max(20, maxCenter - minCenter);
+        // 1. Speed scaling with score
+        currentScrollSpeed = Math.min(395, baseScrollSpeed + score * 4.2);
+        const dx = currentScrollSpeed * stepDt;
+        worldDistance += dx;
 
-        const isMoving = volatileActive && (Math.random() < Math.min(0.75, 0.42 + score * 0.015));
-        const moveAmp = isMoving ? (26 + Math.random() * 34) : 0;
-        const moveSpeed = isMoving ? (1.8 + Math.random() * 1.4) : 0;
-        const movePhase = Math.random() * Math.PI * 2;
-
-        candles.push({
-            x: chartWidth + 40,
-            width: candleWidth,
-            gapCenterY: gapCenterY,
-            gapHeight: gapHeight,
-            baseTopEnd: gapCenterY - gapHeight / 2,
-            baseBottomStart: gapCenterY + gapHeight / 2,
-            topEnd: gapCenterY - gapHeight / 2,
-            bottomStart: gapCenterY + gapHeight / 2,
-            wickLen: 11,
-            passed: false,
-            moving: isMoving,
-            amp: moveAmp,
-            speed: moveSpeed,
-            phase: movePhase
-        });
-    }
-
-    function activateVolatileMarket() {
-        if (volatileActive) return;
-        volatileActive = true;
-        playAlertSound();
-        marketAlertEl.textContent = 'Volatile market! Some candles are moving';
-        marketAlertEl.classList.add('visible');
-
-        candles.forEach((c, idx) => {
-            if (idx % 2 === 0 && !c.moving) {
-                c.moving = true;
-                c.amp = 32;
-                c.speed = 2.2;
-                c.phase = Math.random() * Math.PI * 2;
-            }
-        });
-
-        clearTimeout(volatileBannerTimeout);
-        volatileBannerTimeout = setTimeout(() => {
-            marketAlertEl.classList.remove('visible');
-        }, 4200);
-    }
-
-    // --- Helper: Predict exact moving candle top/bottom at future timestamp ---
-    function getCandleBoundsAtTime(c, futureTime) {
-        if (!c.moving) {
-            return { topEnd: c.topEnd, bottomStart: c.bottomStart };
-        }
-        const offset = Math.sin(futureTime * c.speed + c.phase) * c.amp;
-        const minTop = 36;
-        const maxBot = chartBottomY - 36;
-        let predTop = c.baseTopEnd + offset;
-        let predBot = c.baseBottomStart + offset;
-
-        if (predTop < minTop) {
-            const diff = minTop - predTop;
-            predTop += diff;
-            predBot += diff;
-        } else if (predBot > maxBot) {
-            const diff = predBot - maxBot;
-            predTop -= diff;
-            predBot -= diff;
-        }
-        return { topEnd: predTop, bottomStart: predBot };
-    }
-
-    // --- Predictive & Physics-Aware Auto-Pilot AI Controller ---
-    // Evaluates on every FIXED_DT tick so 1x, 10x, and 100x trajectories are 100% identical.
-    function computeAutoPilotHold(currentSpeed) {
-        const hitMargin = player.radius + 9;
-        const ceilingLimit = Math.max(40, player.radius + 14);
-        const floorLimit = chartBottomY - Math.max(42, player.radius + 14);
-
-        let safeTop = ceilingLimit;
-        let safeBottom = floorLimit;
-        let primaryTargetY = (ceilingLimit + floorLimit) * 0.5;
-        let foundPrimary = false;
-        let closestExitTime = Infinity;
-
-        for (let i = 0; i < candles.length; i++) {
-            const c = candles[i];
-            const candleLeft = c.x;
-            const candleRight = c.x + c.width;
-            const ballLeft = player.x - player.radius - 4;
-            const ballRight = player.x + player.radius + 4;
-
-            if (candleRight < ballLeft) continue;
-
-            const distEnter = Math.max(0, candleLeft - ballRight);
-            const distExit = Math.max(0, candleRight - ballLeft);
-            const tEnter = distEnter / Math.max(1, currentSpeed);
-            const tExit = distExit / Math.max(1, currentSpeed);
-
-            if (tEnter > 1.35) continue;
-
-            const tMid = (tEnter + tExit) * 0.5;
-            const bEnter = getCandleBoundsAtTime(c, animTime + tEnter);
-            const bMid = getCandleBoundsAtTime(c, animTime + tMid);
-            const bExit = getCandleBoundsAtTime(c, animTime + tExit);
-
-            const worstTop = Math.max(bEnter.topEnd, bMid.topEnd, bExit.topEnd) + c.wickLen;
-            const worstBottom = Math.min(bEnter.bottomStart, bMid.bottomStart, bExit.bottomStart) - c.wickLen;
-
-            const cSafeTop = Math.max(ceilingLimit, worstTop + hitMargin);
-            const cSafeBottom = Math.min(floorLimit, worstBottom - hitMargin);
-
-            if (tExit < closestExitTime) {
-                closestExitTime = tExit;
-                foundPrimary = true;
-                primaryTargetY = (cSafeTop + cSafeBottom) * 0.5;
-                safeTop = cSafeTop;
-                safeBottom = cSafeBottom;
-            } else if (tEnter < 0.55) {
-                const nextCenter = (cSafeTop + cSafeBottom) * 0.5;
-                const weight = Math.max(0, Math.min(0.32, (0.55 - tEnter) * 0.6));
-                primaryTargetY = primaryTargetY * (1 - weight) + nextCenter * weight;
-            }
-        }
-
-        let targetY = primaryTargetY;
-        if (safeTop <= safeBottom) {
-            targetY = Math.max(safeTop, Math.min(safeBottom, targetY));
-        } else {
-            targetY = (safeTop + safeBottom) * 0.5;
-        }
-
-        // Exact stopping-distance kinematics
-        let predictedStopY = player.y;
-        if (player.vy < 0) {
-            const stopDistUp = (player.vy * player.vy) / (2 * GRAVITY_ACCEL);
-            predictedStopY = player.y - stopDistUp;
-        } else if (player.vy > 0) {
-            const stopDistDown = (player.vy * player.vy) / (2 * Math.abs(CLIMB_ACCEL));
-            predictedStopY = player.y + stopDistDown;
-        }
-
-        if (predictedStopY <= safeTop + 2) {
-            return false;
-        }
-        if (predictedStopY >= safeBottom - 2) {
-            return true;
-        }
-
-        const deadband = foundPrimary ? 1.2 : 2.5;
-        if (predictedStopY > targetY + deadband) {
-            return true;
-        }
-        if (predictedStopY < targetY - deadband) {
-            return false;
-        }
-        return player.y > targetY;
-    }
-
-    // --- Single Fixed-Timestep Physics Step (FIXED_DT = 1/120) ---
-    function stepSimulation(dt) {
-        animTime += dt;
-
-        const currentSpeed = scrollSpeed + Math.min(165, score * 6.5);
-        const dx = currentSpeed * dt;
-        distanceTraveled += dx;
-
+        // 2. Auto-Pilot evaluation per deterministic physics step
         if (cheatAutoPilot) {
-            isHolding = computeAutoPilotHold(currentSpeed);
+            isHolding = computeAutoPilotHold();
         }
 
+        // 3. Player vertical physics
         if (isHolding) {
-            player.vy += CLIMB_ACCEL * dt;
+            player.vy += (player.gravity + player.liftAccel) * stepDt;
         } else {
-            player.vy += GRAVITY_ACCEL * dt;
-        }
-        player.vy = Math.max(-MAX_VEL, Math.min(MAX_VEL, player.vy));
-        player.y += player.vy * dt;
-
-        if (player.y <= player.radius + 4) {
-            player.y = player.radius + 4;
-            player.vy = 0;
-        }
-        if (player.y >= chartBottomY - player.radius) {
-            player.y = chartBottomY - player.radius;
-            triggerGameOver('Kurs menyentuh batas bawah grafik (Support jebol)!');
-            return false;
+            player.vy += player.gravity * stepDt;
         }
 
-        for (let i = 0; i < player.trail.length; i++) {
-            player.trail[i].x -= dx;
+        player.vy = Math.max(player.maxRiseSpeed, Math.min(player.maxFallSpeed, player.vy));
+        player.y += player.vy * stepDt;
+
+        // Top ceiling soft clamp
+        if (player.y < player.radius + 10) {
+            player.y = player.radius + 10;
+            if (player.vy < 0) player.vy = 0;
         }
 
-        const lastTrail = player.trail[player.trail.length - 1];
-        if (!lastTrail || Math.abs(player.x - lastTrail.x) >= 4) {
-            player.trail.push({ x: player.x, y: player.y });
+        // Bottom floor boundary check (Immortal when speedMultiplier > 1)
+        const isImmortal = speedMultiplier > 1;
+        if (player.y > chartBottomY - player.radius) {
+            if (isImmortal) {
+                player.y = chartBottomY - player.radius;
+                if (player.vy > 0) player.vy = 0;
+            } else {
+                player.y = chartBottomY - player.radius;
+                triggerGameOver("Rupiah menguat terlalu ekstrem menembus batas bawah grafik!");
+                return false;
+            }
         }
 
-        while (player.trail.length > 2 && player.trail[1].x < -20) {
-            player.trail.shift();
+        // 4. Update graph trail
+        for (let i = 0; i < trail.length; i++) {
+            trail[i].x -= dx;
+        }
+        trailDistAccumulator += dx;
+        if (trailDistAccumulator >= trailSampleStep) {
+            trailDistAccumulator = 0;
+            trail.push({ x: player.x, y: player.y });
+        }
+        while (trail.length > 2 && trail[1].x < -60) {
+            trail.shift();
         }
 
-        spawnTimer += dt;
-        const dynamicInterval = Math.max(1.12, 1.68 - score * 0.022);
-        if (spawnTimer >= dynamicInterval) {
-            spawnTimer = 0;
-            spawnCandlestick();
-        }
+        // 5. Update Candlestick Obstacles
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+            const obs = obstacles[i];
+            obs.x -= dx;
 
-        for (let i = candles.length - 1; i >= 0; i--) {
-            const c = candles[i];
-            c.x -= dx;
-
-            if (c.moving) {
-                const bounds = getCandleBoundsAtTime(c, animTime);
-                c.topEnd = bounds.topEnd;
-                c.bottomStart = bounds.bottomStart;
+            // Volatile market vertical oscillation
+            if (obs.isMoving) {
+                obs.movePhase += obs.moveFreq * stepDt;
+                const minCenter = obs.gapHeight / 2 + 38;
+                const maxCenter = chartBottomY - obs.gapHeight / 2 - 38;
+                const rawCenter = obs.baseGapCenterY + Math.sin(obs.movePhase) * obs.moveAmp;
+                obs.gapCenterY = Math.max(minCenter, Math.min(maxCenter, rawCenter));
             }
 
-            if (!c.passed && c.x + c.width / 2 < player.x) {
-                c.passed = true;
-                score += 1;
+            // Score check when player passes obstacle center
+            if (!obs.passed && (obs.x + obs.width / 2) < player.x) {
+                obs.passed = true;
+                score++;
                 scoreDisplayEl.textContent = score;
                 scoreDisplayEl.classList.remove('score-pop');
                 void scoreDisplayEl.offsetWidth;
                 scoreDisplayEl.classList.add('score-pop');
                 setTimeout(() => scoreDisplayEl.classList.remove('score-pop'), 140);
 
-                const mult = getSpeedMultiplier();
-                if (mult === 1 || (mult === 10 && score % 4 === 0) || (mult === 100 && score % 25 === 0)) {
+                if (speedMultiplier <= 10) {
                     playScoreSound();
                 }
 
-                if (score === 3) {
-                    activateVolatileMarket();
-                } else if (score > 3 && score % 10 === 0) {
-                    marketAlertEl.textContent = 'High Volatility! Market speed increasing!';
+                // Trigger "Volatile market! Some candles are moving" at score 3
+                if (score === 3 && !volatileAnnounced) {
+                    volatileAnnounced = true;
+                    volatileAlertTimer = 4.2;
                     marketAlertEl.classList.add('visible');
-                    clearTimeout(volatileBannerTimeout);
-                    volatileBannerTimeout = setTimeout(() => {
-                        marketAlertEl.classList.remove('visible');
-                    }, 3000);
+                    playAlertSound();
                 }
             }
 
-            const hitRadius = player.radius - 1.5;
-            const inCandleX = (player.x + hitRadius > c.x) && (player.x - hitRadius < c.x + c.width);
+            // Collision check (Top Candle + Bottom Candle + Wicks) — bypassed when Immortal (speedMultiplier > 1)
+            const topCandleBottom = obs.gapCenterY - obs.gapHeight / 2;
+            const bottomCandleTop = obs.gapCenterY + obs.gapHeight / 2;
+            const hitRadius = player.radius - 2.5;
 
-            const wickCenterX = c.x + c.width / 2;
-            const inWickX = Math.abs(player.x - wickCenterX) < (hitRadius + 1.5);
+            if (!isImmortal) {
+                const hitTopBody = topCandleBottom > 0 && checkCircleRectCollision(
+                    player.x, player.y, hitRadius,
+                    obs.x, 0, obs.width, topCandleBottom
+                );
+                const hitTopWick = topCandleBottom > 0 && checkCircleRectCollision(
+                    player.x, player.y, hitRadius - 1,
+                    obs.x + obs.width / 2 - 2, topCandleBottom, 4, obs.wickLength
+                );
+                const hitBottomBody = bottomCandleTop < chartBottomY && checkCircleRectCollision(
+                    player.x, player.y, hitRadius,
+                    obs.x, bottomCandleTop, obs.width, chartBottomY - bottomCandleTop
+                );
+                const hitBottomWick = bottomCandleTop < chartBottomY && checkCircleRectCollision(
+                    player.x, player.y, hitRadius - 1,
+                    obs.x + obs.width / 2 - 2, bottomCandleTop - obs.wickLength, 4, obs.wickLength
+                );
 
-            if (inCandleX) {
-                if (player.y - hitRadius < c.topEnd || player.y + hitRadius > c.bottomStart) {
-                    triggerGameOver('Grafik menabrak Candlestick Merah!');
+                if (hitTopBody || hitTopWick || hitBottomBody || hitBottomWick) {
+                    triggerGameOver("Grafik menabrak candlestick volatilitas tinggi!");
                     return false;
                 }
             }
-            if (inWickX) {
-                if (player.y - hitRadius < c.topEnd + c.wickLen || player.y + hitRadius > c.bottomStart - c.wickLen) {
-                    triggerGameOver('Grafik menyentuh sumbu (wick) Candlestick!');
-                    return false;
-                }
-            }
 
-            if (c.x + c.width < -60) {
-                candles.splice(i, 1);
+            // Remove offscreen obstacles
+            if (obs.x + obs.width < -100) {
+                obstacles.splice(i, 1);
+            }
+        }
+
+        // Spawn next candlestick continuously
+        if (obstacles.length > 0) {
+            const lastObs = obstacles[obstacles.length - 1];
+            if (lastObs.x < width + 200) {
+                spawnCandlestick(lastObs.x + obstacleSpacing);
+            }
+        }
+
+        // Volatile alert banner countdown
+        if (volatileAlertTimer > 0) {
+            volatileAlertTimer -= stepDt;
+            if (volatileAlertTimer <= 0) {
+                marketAlertEl.classList.remove('visible');
             }
         }
 
         return true;
     }
 
-    // --- Main Physics & Logic Update ---
+    // --- Update Game Logic (Supports 1x, 10x, 100x, 1000x, 10000x via Fixed Sub-Stepping) ---
     function update(dt) {
-        for (let i = particles.length - 1; i >= 0; i--) {
-            const p = particles[i];
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.life -= dt * 1.8;
-            if (p.life <= 0) particles.splice(i, 1);
-        }
-
         if (gameState !== 'PLAYING') {
             animTime += dt;
+            for (let i = particles.length - 1; i >= 0; i--) {
+                const p = particles[i];
+                p.x += p.vx * dt;
+                p.y += p.vy * dt;
+                p.vy += 480 * dt;
+                p.alpha -= dt * 1.6;
+                if (p.alpha <= 0) particles.splice(i, 1);
+            }
             return;
         }
 
-        const speedMultiplier = getSpeedMultiplier();
+        const FIXED_DT = speedMultiplier >= 1000 ? (1 / 60) : (1 / 120);
+        const maxStepsPerFrame = speedMultiplier >= 10000 ? 3500 : (speedMultiplier >= 1000 ? 600 : 120);
         physicsAccumulator += dt * speedMultiplier;
 
-        const maxStepsPerFrame = 220;
-        let stepsExecuted = 0;
+        // Prevent spiral of death if browser tab lagged
+        const maxAccumulator = FIXED_DT * maxStepsPerFrame;
+        if (physicsAccumulator > maxAccumulator) {
+            physicsAccumulator = maxAccumulator;
+        }
 
-        while (physicsAccumulator >= FIXED_DT && stepsExecuted < maxStepsPerFrame) {
+        let steps = 0;
+        while (physicsAccumulator >= FIXED_DT && steps < maxStepsPerFrame) {
             physicsAccumulator -= FIXED_DT;
-            stepsExecuted++;
-            const alive = stepSimulation(FIXED_DT);
-            if (!alive) {
+            steps++;
+            const stillPlaying = stepSimulation(FIXED_DT);
+            if (!stillPlaying) {
                 physicsAccumulator = 0;
                 break;
             }
         }
 
-        if (stepsExecuted >= maxStepsPerFrame) {
-            physicsAccumulator = 0;
-        }
-
-        updateFinanceUI();
+        updateFinanceHeader();
     }
 
-    // --- Rendering ---
-    function drawGridAndAxes() {
+    // --- Render Google Finance Chart & Game Elements ---
+    function render() {
         const theme = isDarkMode ? THEMES.dark : THEMES.light;
 
+        ctx.clearRect(0, 0, width, height);
+
+        // Background
         ctx.fillStyle = theme.bg;
         ctx.fillRect(0, 0, width, height);
 
-        ctx.lineWidth = 1;
-        ctx.font = '400 13px Roboto, Inter, sans-serif';
+        // 1. Horizontal Grid Lines & Right Y-Axis Labels
+        ctx.font = '500 13px Roboto, Inter, sans-serif';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
 
-        GRID_LEVELS.forEach(rate => {
+        GRID_LEVELS.forEach((rate) => {
             const y = Math.round(rateToY(rate)) + 0.5;
-            if (y > 10 && y < chartBottomY - 10) {
+            if (y >= 0 && y <= chartBottomY) {
                 ctx.strokeStyle = theme.gridLine;
+                ctx.lineWidth = 1;
                 ctx.beginPath();
                 ctx.moveTo(0, y);
                 ctx.lineTo(chartWidth, y);
                 ctx.stroke();
 
                 ctx.fillStyle = theme.axisText;
-                ctx.fillText(rate.toLocaleString('en-US'), chartWidth + 14, y);
+                ctx.fillText(rate.toLocaleString('en-US'), chartWidth + 12, y);
             }
         });
 
-        const firstDayIndex = Math.floor(distanceTraveled / daySpacing);
-        const offsetX = -(distanceTraveled % daySpacing);
+        // 2. Vertical Grid Lines & Bottom X-Axis Date Labels
+        const firstVisibleDay = Math.floor(worldDistance / daySpacing);
+        const lastVisibleDay = Math.ceil((worldDistance + chartWidth) / daySpacing) + 1;
 
         ctx.textAlign = 'center';
         ctx.textBaseline = 'top';
 
-        for (let i = 0; i * daySpacing + offsetX < chartWidth + daySpacing; i++) {
-            const x = Math.round(i * daySpacing + offsetX) + 0.5;
-            if (x >= 0 && x <= chartWidth) {
+        for (let dayIdx = firstVisibleDay; dayIdx <= lastVisibleDay; dayIdx++) {
+            const screenX = dayIdx * daySpacing - worldDistance;
+            if (screenX >= -40 && screenX <= chartWidth + 40) {
+                const lineX = Math.round(screenX) + 0.5;
                 ctx.strokeStyle = theme.gridLine;
+                ctx.lineWidth = 1;
                 ctx.beginPath();
-                ctx.moveTo(x, 0);
-                ctx.lineTo(x, chartBottomY);
+                ctx.moveTo(lineX, 0);
+                ctx.lineTo(lineX, chartBottomY);
                 ctx.stroke();
 
-                const label = formatDateLabel(firstDayIndex + i);
-                ctx.fillStyle = theme.axisText;
-                ctx.fillText(label, x, chartBottomY + 14);
+                if (dayIdx >= 0 && screenX >= 15 && screenX <= chartWidth - 15) {
+                    ctx.fillStyle = theme.axisText;
+                    ctx.fillText(getDateLabelForDayOffset(dayIdx), screenX, chartBottomY + 14);
+                }
             }
         }
 
+        // Bottom X-Axis Solid Line
         ctx.strokeStyle = theme.axisLine;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         ctx.moveTo(0, Math.round(chartBottomY) + 0.5);
         ctx.lineTo(chartWidth, Math.round(chartBottomY) + 0.5);
         ctx.stroke();
-    }
 
-    function drawChartLineAndPlayer() {
-        const theme = isDarkMode ? THEMES.dark : THEMES.light;
-        const pts = player.trail;
+        // 3. Clip chart region so candlesticks & graph never bleed into axes
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, chartWidth, chartBottomY);
+        ctx.clip();
 
-        if (pts.length > 1) {
-            ctx.save();
+        // 4. Draw Red Graph Area Fill & Smooth Line
+        if (trail.length > 1) {
+            const points = [...trail, { x: player.x, y: player.y }];
+
+            const areaGrad = ctx.createLinearGradient(0, 0, 0, chartBottomY);
+            areaGrad.addColorStop(0, theme.areaTop);
+            areaGrad.addColorStop(0.65, theme.areaMid);
+            areaGrad.addColorStop(1, theme.areaBot);
+
             ctx.beginPath();
-            ctx.rect(0, 0, chartWidth, chartBottomY);
-            ctx.clip();
+            ctx.moveTo(points[0].x, chartBottomY);
+            ctx.lineTo(points[0].x, points[0].y);
 
-            ctx.beginPath();
-            ctx.moveTo(pts[0].x, pts[0].y);
-            for (let i = 1; i < pts.length; i++) {
-                ctx.lineTo(pts[i].x, pts[i].y);
+            for (let i = 1; i < points.length - 1; i++) {
+                const xc = (points[i].x + points[i + 1].x) / 2;
+                const yc = (points[i].y + points[i + 1].y) / 2;
+                ctx.quadraticCurveTo(points[i].x, points[i].y, xc, yc);
             }
-            ctx.lineTo(player.x, player.y);
-            ctx.lineTo(player.x, chartBottomY);
-            ctx.lineTo(pts[0].x, chartBottomY);
+            const lastPt = points[points.length - 1];
+            ctx.lineTo(lastPt.x, lastPt.y);
+            ctx.lineTo(lastPt.x, chartBottomY);
             ctx.closePath();
-
-            const grad = ctx.createLinearGradient(0, 0, 0, chartBottomY);
-            grad.addColorStop(0, theme.areaTop);
-            grad.addColorStop(0.65, theme.areaMid);
-            grad.addColorStop(1, theme.areaBot);
-            ctx.fillStyle = grad;
+            ctx.fillStyle = areaGrad;
             ctx.fill();
 
+            // Stroke the red line
             ctx.beginPath();
-            ctx.moveTo(pts[0].x, pts[0].y);
-            for (let i = 1; i < pts.length; i++) {
-                ctx.lineTo(pts[i].x, pts[i].y);
+            ctx.moveTo(points[0].x, points[0].y);
+            for (let i = 1; i < points.length - 1; i++) {
+                const xc = (points[i].x + points[i + 1].x) / 2;
+                const yc = (points[i].y + points[i + 1].y) / 2;
+                ctx.quadraticCurveTo(points[i].x, points[i].y, xc, yc);
             }
-            ctx.lineTo(player.x, player.y);
+            ctx.lineTo(lastPt.x, lastPt.y);
             ctx.strokeStyle = theme.lineColor;
             ctx.lineWidth = 3.2;
-            ctx.lineJoin = 'round';
             ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
             if (isDarkMode) {
                 ctx.shadowColor = theme.lineGlow;
                 ctx.shadowBlur = 10;
             }
             ctx.stroke();
             ctx.shadowBlur = 0;
-
-            ctx.restore();
         }
 
-        // Player Red Dot + Pulsing Halo (with subtle secret ring when cheat is active)
-        const pulse = Math.sin(animTime * 6) * 2.5;
-        const speedMult = getSpeedMultiplier();
+        // 5. Draw Red Candlestick Obstacles
+        obstacles.forEach((obs) => {
+            const topHeight = obs.gapCenterY - obs.gapHeight / 2;
+            const bottomY = obs.gapCenterY + obs.gapHeight / 2;
+            const bottomHeight = chartBottomY - bottomY;
+            const centerX = obs.x + obs.width / 2;
 
-        ctx.beginPath();
-        ctx.arc(player.x, player.y, player.haloRadius + pulse, 0, Math.PI * 2);
-        ctx.fillStyle = theme.haloFill;
-        ctx.fill();
-
-        if (speedMult === 10) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(player.x, player.y, player.radius + 5.5, 0, Math.PI * 2);
-            ctx.setLineDash([4, 3]);
-            ctx.lineWidth = 1.8;
-            ctx.strokeStyle = '#38bdf8';
-            ctx.stroke();
-            ctx.restore();
-        } else if (speedMult === 100) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(player.x, player.y, player.radius + 6, 0, Math.PI * 2);
-            ctx.lineWidth = 2;
-            ctx.strokeStyle = '#22d3ee';
-            ctx.stroke();
-            ctx.restore();
-        }
-
-        ctx.beginPath();
-        ctx.arc(player.x, player.y, player.radius + 2.2, 0, Math.PI * 2);
-        if (cheatAutoPilot) {
-            ctx.fillStyle = '#fbbf24';
-        } else if (speedMult === 100) {
-            ctx.fillStyle = '#22d3ee';
-        } else if (speedMult === 10) {
-            ctx.fillStyle = '#38bdf8';
-        } else {
-            ctx.fillStyle = theme.dotRing;
-        }
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(player.x, player.y, player.radius, 0, Math.PI * 2);
-        ctx.fillStyle = theme.dotFill;
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.arc(player.x - 3, player.y - 3, 2.3, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-        ctx.fill();
-    }
-
-    function drawCandlesticks() {
-        const theme = isDarkMode ? THEMES.dark : THEMES.light;
-
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, chartWidth, chartBottomY);
-        ctx.clip();
-
-        candles.forEach(c => {
-            const centerX = c.x + c.width / 2;
-
-            // --- TOP CANDLESTICK ---
-            if (c.topEnd > 0) {
-                ctx.strokeStyle = theme.candleBorder;
-                ctx.lineWidth = 3;
-                ctx.beginPath();
-                ctx.moveTo(centerX, c.topEnd);
-                ctx.lineTo(centerX, c.topEnd + c.wickLen);
-                ctx.stroke();
-
+            // Top Candlestick (Body + Bottom Wick)
+            if (topHeight > 0) {
                 ctx.fillStyle = theme.candleFill;
-                ctx.fillRect(c.x, -4, c.width, c.topEnd + 4);
+                ctx.fillRect(obs.x, 0, obs.width, topHeight);
 
                 ctx.fillStyle = theme.candleHighlight;
-                ctx.fillRect(c.x + 3, -4, 6, c.topEnd + 4);
+                ctx.fillRect(obs.x + 4, 0, 7, topHeight);
 
                 ctx.strokeStyle = theme.candleBorder;
                 ctx.lineWidth = 2;
-                ctx.strokeRect(c.x, -4, c.width, c.topEnd + 4);
+                ctx.strokeRect(obs.x, -2, obs.width, topHeight + 2);
+
+                ctx.fillStyle = theme.candleBorder;
+                ctx.fillRect(centerX - 2, topHeight, 4, obs.wickLength);
             }
 
-            // --- BOTTOM CANDLESTICK ---
-            if (c.bottomStart < chartBottomY) {
-                const botHeight = chartBottomY - c.bottomStart;
-
-                ctx.strokeStyle = theme.candleBorder;
-                ctx.lineWidth = 3;
-                ctx.beginPath();
-                ctx.moveTo(centerX, c.bottomStart);
-                ctx.lineTo(centerX, c.bottomStart - c.wickLen);
-                ctx.stroke();
-
+            // Bottom Candlestick (Body + Top Wick)
+            if (bottomHeight > 0) {
                 ctx.fillStyle = theme.candleFill;
-                ctx.fillRect(c.x, c.bottomStart, c.width, botHeight + 4);
+                ctx.fillRect(obs.x, bottomY, obs.width, bottomHeight);
 
                 ctx.fillStyle = theme.candleHighlight;
-                ctx.fillRect(c.x + 3, c.bottomStart, 6, botHeight + 4);
+                ctx.fillRect(obs.x + 4, bottomY, 7, bottomHeight);
 
                 ctx.strokeStyle = theme.candleBorder;
                 ctx.lineWidth = 2;
-                ctx.strokeRect(c.x, c.bottomStart, c.width, botHeight + 4);
+                ctx.strokeRect(obs.x, bottomY, obs.width, bottomHeight + 2);
+
+                ctx.fillStyle = theme.candleBorder;
+                ctx.fillRect(centerX - 2, bottomY - obs.wickLength, 4, obs.wickLength);
             }
         });
 
-        ctx.restore();
-    }
+        // 6. Draw Player Dot (Red tracker dot with translucent pulse halo)
+        if (gameState !== 'GAMEOVER') {
+            const pulse = 24 + Math.sin(animTime * 6) * 2.5;
 
-    function drawParticles() {
-        const theme = isDarkMode ? THEMES.dark : THEMES.light;
-        particles.forEach(p => {
-            ctx.save();
-            ctx.globalAlpha = Math.max(0, p.life);
-            ctx.fillStyle = theme.particleFill;
             ctx.beginPath();
-            ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+            ctx.arc(player.x, player.y, pulse, 0, Math.PI * 2);
+            ctx.fillStyle = theme.haloFill;
+            ctx.fill();
+
+            // Subtle gold ring indicator when secret Auto-Pilot (C) is active
+            if (cheatAutoPilot) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(player.x, player.y, pulse + 4, 0, Math.PI * 2);
+                ctx.strokeStyle = 'rgba(245, 158, 11, 0.72)';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            // Subtle speed ring indicator when secret Speed (V: 10x / 100x / 1000x / 10000x) is active
+            if (speedMultiplier > 1) {
+                ctx.save();
+                ctx.beginPath();
+                ctx.arc(player.x, player.y, pulse + 8, 0, Math.PI * 2);
+                let speedColor = 'rgba(59, 130, 246, 0.8)';
+                if (speedMultiplier === 100) speedColor = 'rgba(14, 165, 233, 0.9)';
+                else if (speedMultiplier === 1000) speedColor = 'rgba(168, 85, 247, 0.92)';
+                else if (speedMultiplier >= 10000) speedColor = 'rgba(244, 63, 94, 0.95)';
+                ctx.strokeStyle = speedColor;
+                ctx.lineWidth = speedMultiplier >= 1000 ? 2.5 : (speedMultiplier >= 100 ? 2.2 : 1.5);
+                ctx.setLineDash(speedMultiplier >= 1000 ? [] : (speedMultiplier >= 100 ? [8, 4] : [5, 5]));
+                ctx.stroke();
+                ctx.restore();
+            }
+
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.radius + 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = theme.dotRing;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(player.x, player.y, player.radius, 0, Math.PI * 2);
+            ctx.fillStyle = theme.dotFill;
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.arc(player.x - 3, player.y - 3, 3, 0, Math.PI * 2);
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+            ctx.fill();
+        }
+
+        // 7. Draw Crash Particles
+        particles.forEach((p) => {
+            ctx.save();
+            ctx.globalAlpha = Math.max(0, p.alpha);
+            ctx.fillStyle = p.color;
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
             ctx.fill();
             ctx.restore();
         });
-    }
 
-    function render() {
-        drawGridAndAxes();
-        drawCandlesticks();
-        drawChartLineAndPlayer();
-        drawParticles();
+        ctx.restore();
     }
 
     // --- Main Animation Loop ---
@@ -1512,14 +1562,17 @@
         lastTimestamp = timestamp;
         const dt = Math.min(rawDt, 0.05);
 
-        update(dt);
-        render();
+        if (!isPortraitBlocked) {
+            update(dt);
+            render();
+        }
 
         requestAnimationFrame(gameLoop);
     }
 
     // --- Input Event Listeners ---
     function handleHoldStart(e) {
+        if (isPortraitBlocked) return;
         if (e && e.target && e.target.closest('button')) return;
         if (gameState === 'PLAYING') {
             initAudio();
@@ -1539,6 +1592,7 @@
     window.addEventListener('mouseup', handleHoldEnd);
 
     window.addEventListener('touchstart', (e) => {
+        if (isPortraitBlocked) return;
         if (e.target && e.target.closest('button')) return;
         if (gameState === 'PLAYING') {
             e.preventDefault();
@@ -1549,39 +1603,50 @@
         }
     }, { passive: false });
 
-    window.addEventListener('touchend', handleHoldEnd);
-    window.addEventListener('touchcancel', handleHoldEnd);
+    window.addEventListener('touchend', (e) => {
+        if (e.target && e.target.closest('button')) return;
+        handleHoldEnd();
+    });
 
     window.addEventListener('keydown', (e) => {
-        const keyLower = (e.key || '').toLowerCase();
+        if (isPortraitBlocked) return;
 
-        // Secret Cheat Key 'C': Toggle Auto-Pilot
-        if ((e.code === 'KeyC' || keyLower === 'c') && !e.repeat) {
+        // Secret Cheat Key C: Toggle Auto-Pilot AI
+        if (e.code === 'KeyC' && !e.repeat) {
             e.preventDefault();
-            toggleAutoPilot();
+            initAudio();
+            cheatAutoPilot = !cheatAutoPilot;
+            if (!cheatAutoPilot) {
+                isHolding = false;
+            }
+            playCheatToggleSound(cheatAutoPilot, false);
             return;
         }
 
-        // Secret Cheat Key 'V': Cycle Turbo Speed (1x -> 10x -> 100x -> 1x)
-        if ((e.code === 'KeyV' || keyLower === 'v') && !e.repeat) {
+        // Secret Cheat Key V: Cycle Speed (1x -> 10x -> 100x -> 1000x -> 10000x -> 1x)
+        if (e.code === 'KeyV' && !e.repeat) {
             e.preventDefault();
-            cycleTurboSpeed();
+            initAudio();
+            speedStage = (speedStage + 1) % SPEED_LEVELS.length;
+            speedMultiplier = SPEED_LEVELS[speedStage];
+            physicsAccumulator = 0;
+            playCheatToggleSound(speedMultiplier > 1, true);
             return;
         }
 
         if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
             e.preventDefault();
-            if (gameState === 'START') {
-                startGame();
-            } else if (gameState === 'GAMEOVER') {
-                startGame();
-            } else if (gameState === 'PLAYING') {
+            if (gameState === 'PLAYING') {
                 initAudio();
                 if (!cheatAutoPilot) {
                     isHolding = true;
                 }
+            } else if (gameState === 'START' && !e.repeat) {
+                startGame();
+            } else if (gameState === 'GAMEOVER' && !e.repeat && !gameoverOverlay.classList.contains('hidden')) {
+                startGame();
             }
-        } else if (e.code === 'KeyP' || e.code === 'Escape') {
+        } else if ((e.code === 'KeyP' || e.code === 'Escape') && !e.repeat) {
             if (gameState === 'PLAYING' || gameState === 'PAUSED') {
                 togglePause();
             }
@@ -1590,32 +1655,49 @@
 
     window.addEventListener('keyup', (e) => {
         if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
-            if (!cheatAutoPilot) {
-                isHolding = false;
-            }
+            handleHoldEnd();
         }
     });
 
-    // --- Button Click Handlers ---
-    startBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        startGame();
-    });
+    // --- UI Button Actions ---
+    function startGame() {
+        if (window.innerHeight > window.innerWidth) return;
+        initAudio();
+        try {
+            if (screen.orientation && screen.orientation.lock) {
+                screen.orientation.lock('landscape').catch(() => {});
+            }
+        } catch (e) {}
+        setupInitialScene();
+        gameState = 'PLAYING';
+        startOverlay.classList.add('hidden');
+        pauseOverlay.classList.add('hidden');
+        gameoverOverlay.classList.add('hidden');
+        iconPause.classList.remove('hidden');
+        iconPlay.classList.add('hidden');
+    }
 
-    restartBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        startGame();
-    });
+    function togglePause() {
+        if (gameState === 'PLAYING') {
+            gameState = 'PAUSED';
+            isHolding = false;
+            pauseOverlay.classList.remove('hidden');
+            iconPause.classList.add('hidden');
+            iconPlay.classList.remove('hidden');
+        } else if (gameState === 'PAUSED') {
+            if (window.innerHeight > window.innerWidth) return;
+            gameState = 'PLAYING';
+            pauseOverlay.classList.add('hidden');
+            iconPause.classList.remove('hidden');
+            iconPlay.classList.add('hidden');
+            lastTimestamp = performance.now();
+        }
+    }
 
-    resumeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        togglePause();
-    });
-
-    restartFromPauseBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        startGame();
-    });
+    startBtn.addEventListener('click', startGame);
+    restartBtn.addEventListener('click', startGame);
+    restartFromPauseBtn.addEventListener('click', startGame);
+    resumeBtn.addEventListener('click', togglePause);
 
     pauseBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1624,27 +1706,26 @@
         }
     });
 
-    themeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        applyTheme(!isDarkMode);
-    });
-
     soundBtn.addEventListener('click', (e) => {
         e.stopPropagation();
-        initAudio();
         soundMuted = !soundMuted;
         if (soundMuted) {
             iconSoundOn.classList.add('hidden');
             iconSoundOff.classList.remove('hidden');
         } else {
+            initAudio();
             iconSoundOn.classList.remove('hidden');
             iconSoundOff.classList.add('hidden');
         }
     });
 
-    // Initialize and start loop immediately
+    themeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        applyTheme(!isDarkMode);
+    });
+
+    // --- Boot Game Immediately ---
     setupInitialScene();
-    render();
     requestAnimationFrame(gameLoop);
 })();
 </script>
